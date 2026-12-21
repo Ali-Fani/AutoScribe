@@ -42,16 +42,44 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Build application
-        run: >
-          pyinstaller --noconfirm --clean --onefile
-          --noconsole
-          --name AutoScribe
-          --collect-data customtkinter
-          main.py
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
 
-      - name: Copy runtime data
-        run: python -c "import shutil; shutil.copy2('locations.json', 'dist/locations.json')"
+      - name: Build application
+        shell: bash
+        run: |
+          options=(--noconfirm --clean --onefile --noconsole --name AutoScribe
+            --collect-data customtkinter --add-data "locations.json:.")
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            options+=(--icon assets/autoscribe.ico --add-data "assets/autoscribe.ico:assets"
+              --add-data "assets/vazirmatn:assets/vazirmatn")
+          fi
+          python -m PyInstaller "${options[@]}" main.py
+
+      - name: Smoke-test Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $smokeDir = Join-Path $env:RUNNER_TEMP 'autoscribe-smoke'
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'autoscribe-user-data'
+          New-Item -ItemType Directory -Path $smokeDir | Out-Null
+          $userData = Join-Path $env:LOCALAPPDATA 'AutoScribe'
+          New-Item -ItemType Directory -Path $userData | Out-Null
+          '{"language":"fa"}' | Set-Content -LiteralPath (Join-Path $userData 'config.json') -Encoding utf8
+          $smokeExe = Join-Path $smokeDir 'AutoScribe.exe'
+          Copy-Item -LiteralPath dist/AutoScribe.exe -Destination $smokeExe
+          $app = Start-Process -FilePath $smokeExe -ArgumentList '--smoke-test' -WorkingDirectory $smokeDir -PassThru
+          if (-not $app.WaitForExit(90000)) {
+            $app.Kill($true)
+            throw 'AutoScribe did not complete its startup check.'
+          }
+          if ($app.ExitCode -ne 0) { throw "AutoScribe exited with code $($app.ExitCode)." }
+          foreach ($file in @('config.json', 'windscribe_results.db')) {
+            if (-not (Test-Path (Join-Path $env:LOCALAPPDATA "AutoScribe/$file"))) {
+              throw "AutoScribe did not initialize $file in the user data directory."
+            }
+            if (Test-Path (Join-Path $smokeDir $file)) { throw "AutoScribe wrote $file next to the executable." }
+          }
 
       - name: Package application
         shell: bash
@@ -59,10 +87,10 @@ jobs:
           cd dist
           python -c "import os, platform; print(platform.system())"
           if [ "$RUNNER_OS" = "Windows" ]; then
-            7z a "../AutoScribe-${{ matrix.platform }}.zip" AutoScribe.exe locations.json
+            7z a "../AutoScribe-${{ matrix.platform }}.zip" AutoScribe.exe
           else
             chmod +x AutoScribe
-            zip "../AutoScribe-${{ matrix.platform }}.zip" AutoScribe locations.json
+            zip "../AutoScribe-${{ matrix.platform }}.zip" AutoScribe
           fi
 
       - uses: actions/upload-artifact@v4

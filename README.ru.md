@@ -95,10 +95,10 @@ python main.py
 
 ```bash
 pip install pyinstaller
-pyinstaller --noconsole --onefile --name AutoScribe --collect-data customtkinter main.py
+pyinstaller --noconsole --onefile --name AutoScribe --collect-data customtkinter --add-data "locations.json:." --icon assets/autoscribe.ico --add-data "assets/autoscribe.ico:assets" --add-data "assets/vazirmatn:assets/vazirmatn" main.py
 ```
 
-Положите `locations.json` в ту же папку, что и `dist\AutoScribe.exe`.
+Запустите `dist\AutoScribe.exe`. Список серверов встроен, а пользовательские данные хранятся в `%LOCALAPPDATA%\AutoScribe`.
 
 ## Участие в разработке
 

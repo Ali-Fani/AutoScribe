@@ -21,12 +21,15 @@ import threading
 import time
 import tkinter as tk
 import urllib.request
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
 import customtkinter as ctk
 
 import i18n
+from app_data import data_directory, migrate_portable_data
 from i18n import num, t, vis
 
 APP_NAME = "AutoScribe"
@@ -105,10 +108,28 @@ if getattr(sys, "frozen", False):
 else:
     APP_PATH = os.path.dirname(os.path.abspath(__file__))
 
-DB_FILE = os.path.join(APP_PATH, "windscribe_results.db")
-CONFIG_FILE = os.path.join(APP_PATH, "config.json")
-LOCATIONS_FILE = os.path.join(APP_PATH, "locations.json")
-REPORTS_DIR = os.path.join(APP_PATH, "reports")
+DATA_PATH = data_directory(Path(APP_PATH))
+DB_FILE = DATA_PATH / "windscribe_results.db"
+CONFIG_FILE = DATA_PATH / "config.json"
+LOCATIONS_FILE = DATA_PATH / "locations.json"
+REPORTS_DIR = DATA_PATH / "reports"
+ASSETS = Path(__file__).with_name("assets")
+APP_ICON = ASSETS / "autoscribe.ico"
+PERSIAN_FONT = "Vazirmatn"
+
+
+def load_persian_fonts():
+    if not IS_WINDOWS:
+        return
+    import ctypes
+
+    add_font = ctypes.windll.gdi32.AddFontResourceExW
+    add_font.argtypes = (ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_void_p)
+    add_font.restype = ctypes.c_int
+    private = 0x10  # FR_PRIVATE: Windows unloads these faces when AutoScribe exits.
+    for face in ("Regular", "Bold"):
+        path = ASSETS / "vazirmatn" / f"Vazirmatn-{face}.ttf"
+        add_font(str(path), private, None)
 
 DEFAULT_CLI = r"C:\Program Files\Windscribe\windscribe-cli.exe" if IS_WINDOWS else "windscribe-cli"
 # The public server list that windscribe.com/vpn-servers loads; same format as locations.json.
@@ -119,7 +140,7 @@ def init_fonts(root):
     families = set(tkfont.families(root))
     if i18n.LANG == "fa":
         # One font with Persian glyphs everywhere: Tk splits text at font fallbacks, which breaks RTL ordering.
-        SANS = next((f for f in ("Segoe UI", "Tahoma", "DejaVu Sans") if f in families), SANS)
+        SANS = next((f for f in (PERSIAN_FONT, "Segoe UI", "Tahoma", "DejaVu Sans") if f in families), SANS)
         MONO = SANS
     else:
         SANS = next((f for f in ("IBM Plex Sans", "Segoe UI", "Helvetica Neue", "DejaVu Sans") if f in families),
@@ -130,10 +151,14 @@ def init_fonts(root):
 
 
 def sans(size, bold=False):
+    if i18n.RTL and SANS == PERSIAN_FONT and size < 12:
+        size += 1
     return (SANS, size, "bold") if bold else (SANS, size)
 
 
 def mono(size, bold=False):
+    if i18n.RTL:
+        return sans(size, bold)
     return (MONO, size, "bold") if bold else (MONO, size)
 
 
@@ -150,6 +175,28 @@ def hidden_process_kwargs():
     if IS_WINDOWS:
         return {"creationflags": subprocess.CREATE_NO_WINDOW}
     return {}
+
+
+def run_process(cmd, timeout, cancel=None):
+    """Collect output up to a monotonic deadline, terminating the child on cancellation."""
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          encoding="utf-8", errors="replace", **hidden_process_kwargs()) as process:
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or (cancel is not None and cancel.is_set()):
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                try:
+                    stdout, stderr = process.communicate(timeout=min(remaining, 0.2) if cancel else remaining)
+                    return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+                except subprocess.TimeoutExpired:
+                    if cancel is None:
+                        raise
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
 
 
 def resolve_cli(path):
@@ -240,7 +287,7 @@ class ConfigManager:
         if not os.path.exists(CONFIG_FILE):
             return default_data
         try:
-            with open(CONFIG_FILE, "r") as f:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
             for key, val in default_data.items():
                 loaded.setdefault(key, val)
@@ -253,11 +300,15 @@ class ConfigManager:
 
     @staticmethod
     def save_config(data):
+        temp = None
         try:
-            with open(CONFIG_FILE, "w") as f:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=DATA_PATH, delete=False) as f:
+                temp = Path(f.name)
                 json.dump(data, f, indent=4)
-        except Exception as e:
-            print(f"Config Save Error: {e}")
+            os.replace(temp, CONFIG_FILE)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -268,10 +319,13 @@ class LocationManager:
     def load_locations():
         """Returns a flat list of dicts: city, location, country, continent."""
         locations = []
-        if not os.path.exists(LOCATIONS_FILE):
+        source = LOCATIONS_FILE
+        if getattr(sys, "frozen", False) and not os.path.exists(source):
+            source = os.path.join(os.path.dirname(__file__), "locations.json")
+        if not os.path.exists(source):
             return locations
         try:
-            with open(LOCATIONS_FILE, "r", encoding="utf-8") as f:
+            with open(source, "r", encoding="utf-8") as f:
                 raw = json.load(f)
 
             for _, entry in raw.get("data", {}).get("locations", {}).items():
@@ -315,10 +369,15 @@ class LocationManager:
             raise ValueError("the response did not contain a server list")
         if not any(isinstance(v, dict) and v.get("pops") for v in locations.values()):
             raise ValueError("the server list has no servers in it")
-        tmp = LOCATIONS_FILE + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(raw)
-        os.replace(tmp, LOCATIONS_FILE)
+        tmp = None
+        try:
+            with NamedTemporaryFile(dir=DATA_PATH, delete=False) as f:
+                tmp = Path(f.name)
+                f.write(raw)
+            os.replace(tmp, LOCATIONS_FILE)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     @staticmethod
     def last_updated():
@@ -340,23 +399,21 @@ class PingRunner:
         keeps the 'Minimum/Maximum/Average' summary line on Windows out of the numbers."""
         times = []
         for line in output.splitlines():
-            if "ttl" not in line.lower():
+            if not re.search(r"\b(?:ttl|hlim)\b|[\da-f]*:[\da-f:%]+:\s", line, re.I):
                 continue
             m = PingRunner.TIME_RE.search(line)
             if m:
                 times.append(float(m.group(1).replace(",", ".")))
         return times
 
-    def run(self, host, count=5, reply_timeout_ms=2000):
+    def run(self, host, count=5, reply_timeout_ms=2000, cancel=None):
         """Returns ({"avg", "min", "max", "loss"}, None) or (None, error)."""
         if IS_WINDOWS:
             cmd = ["ping", "-n", str(count), "-w", str(reply_timeout_ms), host]
         else:
             cmd = ["ping", "-c", str(count), "-W", str(max(1, reply_timeout_ms // 1000)), host]
         try:
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=count * (reply_timeout_ms / 1000 + 1) + 5, **hidden_process_kwargs())
+            result = run_process(cmd, count * (reply_timeout_ms / 1000 + 1) + 5, cancel)
         except FileNotFoundError:
             return None, "ping command not found"
         except subprocess.TimeoutExpired:
@@ -364,7 +421,7 @@ class PingRunner:
         except Exception as e:
             return None, str(e)
 
-        times = self.parse(result.stdout)
+        times = self.parse(result.stdout)[:count]
         if not times:
             return None, "no replies"
         return {
@@ -382,18 +439,31 @@ class DatabaseManager:
     EXPORT_COLUMNS = ["city", "location", "country", "protocol", "port", "status",
                       "duration", "ping", "packet_loss", "profile_name", "timestamp"]
 
-    def __init__(self, app=None):
-        self.app = app
+    def __init__(self):
         self.lock = threading.RLock()
         self.conn = sqlite3.connect(DB_FILE, check_same_thread=False)
-        self.cursor = self.conn.cursor()
+        self.conn.execute("PRAGMA foreign_keys = ON")
         self.create_table()
 
     def create_table(self):
-        with self.lock:
-            self.cursor.execute('''
+        with self.lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.conn.execute('''
+                CREATE TABLE IF NOT EXISTS runs (
+                    id INTEGER PRIMARY KEY,
+                    profile_name TEXT NOT NULL,
+                    started TEXT NOT NULL,
+                    settings TEXT,
+                    completed INTEGER NOT NULL DEFAULT 0
+                )
+            ''')
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(tests)")}
+            if cols and "run_id" not in cols:
+                self.conn.execute("ALTER TABLE tests RENAME TO legacy_tests")
+            self.conn.execute('''
                 CREATE TABLE IF NOT EXISTS tests (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER NOT NULL REFERENCES runs(id),
                     location TEXT,
                     city TEXT,
                     country TEXT,
@@ -405,56 +475,74 @@ class DatabaseManager:
                     packet_loss REAL,
                     profile_name TEXT,
                     timestamp TEXT,
-                    UNIQUE(location, city, country, protocol, port)
+                    UNIQUE(run_id, location, city, country, protocol, port)
                 )
             ''')
-            self.conn.commit()
-            # Older databases from the speedtest version: add the new column if missing.
-            cols = [r[1] for r in self.cursor.execute("PRAGMA table_info(tests)").fetchall()]
-            if "packet_loss" not in cols:
-                self.cursor.execute("ALTER TABLE tests ADD COLUMN packet_loss REAL")
-                self.conn.commit()
+            if cols and "run_id" not in cols:
+                started = self.conn.execute("SELECT MIN(timestamp) FROM legacy_tests").fetchone()[0]
+                if self.conn.execute("SELECT 1 FROM legacy_tests LIMIT 1").fetchone():
+                    run_id = self.conn.execute(
+                        "INSERT INTO runs (profile_name, started, completed) VALUES (?, ?, 1)",
+                        ("Legacy", started or self.timestamp())).lastrowid
+                    loss = "packet_loss" if "packet_loss" in cols else "NULL"
+                    self.conn.execute(f'''
+                        INSERT INTO tests (id, run_id, {", ".join(self.EXPORT_COLUMNS)})
+                        SELECT id, ?, city, location, country, protocol, port, status,
+                               duration, ping, {loss}, profile_name, timestamp FROM legacy_tests
+                    ''', (run_id,))
+                self.conn.execute("DROP TABLE legacy_tests")
 
-    def record_result(self, location, city, country, proto, port, status, duration, ping, loss, profile_name):
-        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with self.lock:
-            try:
-                self.cursor.execute('''
-                    INSERT OR REPLACE INTO tests
-                    (location, city, country, protocol, port, status, duration, ping, packet_loss, profile_name, timestamp)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (location, city, country, proto, port, status, round(duration, 2), ping, loss,
-                      profile_name, timestamp))
-                self.conn.commit()
-                return True
-            except Exception as e:
-                if self.app:
-                    self.app.post(self.app.log_message, f"DB ERROR: {e}", "FAILURE")
-                return False
+    @staticmethod
+    def timestamp():
+        return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    def get_row_count(self):
-        with self.lock:
-            try:
-                self.cursor.execute("SELECT COUNT(*) FROM tests")
-                return self.cursor.fetchone()[0]
-            except Exception:
-                return 0
+    def open_run(self, profile_name, settings, resume):
+        with self.lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if resume:
+                match = self.conn.execute(
+                    "SELECT id FROM runs WHERE settings=? AND completed=0 ORDER BY id DESC LIMIT 1",
+                    (settings,)).fetchone()
+                if match:
+                    return match[0]
+            return self.conn.execute(
+                "INSERT INTO runs (profile_name, started, settings) VALUES (?, ?, ?)",
+                (profile_name, self.timestamp(), settings)).lastrowid
 
-    def is_tested(self, location, city, country, proto, port):
+    def list_runs(self):
         with self.lock:
-            self.cursor.execute(
-                "SELECT 1 FROM tests WHERE location=? AND city=? AND country=? AND protocol=? AND port=?",
-                (location, city, country, proto, port))
-            return self.cursor.fetchone() is not None
+            return self.conn.execute(
+                "SELECT id, profile_name, started, settings IS NULL FROM runs ORDER BY id DESC"
+            ).fetchall()
 
-    def fetch_results(self):
+    def finish_run(self, run_id, total):
+        with self.lock, self.conn:
+            self.conn.execute(
+                """UPDATE runs SET completed=1 WHERE id=?
+                   AND (SELECT COUNT(*) FROM tests WHERE run_id=?) = ?""", (run_id, run_id, total))
+
+    def record_result(self, run_id, location, city, country, proto, port, status, duration, ping, loss, profile_name):
+        with self.lock, self.conn:
+            self.conn.execute('''
+                INSERT OR REPLACE INTO tests
+                (run_id, location, city, country, protocol, port, status, duration, ping, packet_loss,
+                 profile_name, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (run_id, location, city, country, proto, port, status, round(duration, 2), ping, loss,
+                  profile_name, self.timestamp()))
+
+    def tested_routes(self, run_id):
         with self.lock:
-            self.cursor.execute(
+            return set(self.conn.execute(
+                "SELECT location, city, country, protocol, port FROM tests WHERE run_id=?", (run_id,)))
+
+    def fetch_results(self, run_id):
+        with self.lock:
+            return self.conn.execute(
                 "SELECT city, location, country, protocol, port, status, duration, ping, packet_loss "
-                "FROM tests ORDER BY id")
-            return self.cursor.fetchall()
+                "FROM tests WHERE run_id=? ORDER BY id", (run_id,)).fetchall()
 
-    def export_to_csv(self, current_profile_name="Manual"):
+    def export_to_csv(self, run_id, profile_name="Manual"):
         try:
             os.makedirs(REPORTS_DIR, exist_ok=True)
         except OSError as e:
@@ -468,13 +556,13 @@ class DatabaseManager:
                     max_id = max(max_id, int(head))
 
         ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        safe_profile = "".join(c for c in current_profile_name if c.isalnum() or c in (" ", "-", "_")).strip()
+        safe_profile = "".join(c for c in profile_name if c.isalnum() or c in (" ", "-", "_")).strip()
         safe_profile = safe_profile.replace(" ", "_") or "Manual"
         csv_file = os.path.join(REPORTS_DIR, f"{max_id + 1}_{safe_profile}_{ts}.csv")
 
         with self.lock:
-            self.cursor.execute(f"SELECT {', '.join(self.EXPORT_COLUMNS)} FROM tests ORDER BY id")
-            rows = self.cursor.fetchall()
+            rows = self.conn.execute(f"SELECT {', '.join(self.EXPORT_COLUMNS)} FROM tests WHERE run_id=? ORDER BY id",
+                                     (run_id,)).fetchall()
 
         try:
             with open(csv_file, "w", newline="", encoding="utf-8") as f:
@@ -485,250 +573,271 @@ class DatabaseManager:
         except PermissionError:
             return -1, "File Open Error - Close the file if open."
 
-    def clear_db(self):
-        with self.lock:
-            self.cursor.execute("DELETE FROM tests")
-            self.conn.commit()
+    def close(self):
+        self.conn.close()
 
 
 # ---------------------------------------------------------------------------
 # Worker
 # ---------------------------------------------------------------------------
 class WindscribeWorker:
-    # Steps of one test, as shown in the UI.
     DISCONNECT, CONNECT, SETTLE, PING = range(4)
+    CLEANUP_TIMEOUT = 10
 
     def __init__(self, app_instance, cli_cmd=DEFAULT_CLI):
         self.app = app_instance
-        self.db = DatabaseManager(app=app_instance)
+        self.db = DatabaseManager()
         self.pinger = PingRunner()
         self.stop_event = threading.Event()
+        self.thread = None
         self.running = False
         self.cli_cmd = cli_cmd
 
-    # -- helpers (all UI access goes through app.post, never touches widgets directly) --
     def log(self, msg, tag="INFO"):
         self.app.post(self.app.log_message, msg, tag)
 
     def phase(self, idx, state, secs=None):
         self.app.post(self.app.set_phase, idx, state, secs)
 
-    def run_cli(self, args, timeout=30):
-        cmd = [self.cli_cmd] + args
+    def run_cli(self, args, deadline, cancellable=True):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (cancellable and self.stop_event.is_set()):
+            return -1, ""
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                    timeout=timeout, **hidden_process_kwargs())
-            return result.returncode, result.stdout
+            result = run_process([self.cli_cmd, *args], remaining, self.stop_event if cancellable else None)
+            return result.returncode, result.stdout.strip() or result.stderr.strip()
         except subprocess.TimeoutExpired:
             return -1, ""
-        except Exception as e:
-            self.log(f"CLI Error: {e}", "FAILURE")
+        except OSError as e:
+            self.log(f"CLI error: {e}", "FAILURE")
             return -1, ""
 
-    @staticmethod
-    def is_connected_output(out):
-        up = out.upper()
-        return "CONNECTED" in up and "DISCONNECTED" not in up and "CONNECTING" not in up
+    def status(self, deadline, cancellable=True):
+        code, output = self.run_cli(["status"], min(deadline, time.monotonic() + 2), cancellable)
+        if code != 0:
+            return {}
+        fields = {}
+        for line in output.splitlines():
+            label, sep, value = line.partition(":")
+            if sep:
+                fields[label.strip().casefold()] = value.strip()
+        return fields
 
-    def ensure_disconnected(self):
-        for _ in range(5):
-            _, out = self.run_cli(["status"])
-            if "DISCONNECTED" in out.upper():
-                return True
-            self.run_cli(["firewall", "off"])
-            self.run_cli(["disconnect"])
-            if self.stop_event.wait(3):
+    def ensure_disconnected(self, cancellable=True, force_request=False):
+        deadline = time.monotonic() + self.CLEANUP_TIMEOUT
+        if not force_request and self.status(deadline, cancellable).get("connection", "").casefold() == "disconnected":
+            return True
+        self.run_cli(["disconnect", "-n"], min(deadline, time.monotonic() + 3), cancellable)
+        while time.monotonic() < deadline:
+            if cancellable and self.stop_event.is_set():
                 break
-        _, out = self.run_cli(["status"])
-        return "DISCONNECTED" in out.upper()
+            if self.status(deadline, cancellable).get("connection", "").casefold() == "disconnected":
+                return True
+            self.wait(deadline, cancellable)
+        return False
 
-    def wait_for_connection(self, start_time, timeout):
-        while time.time() - start_time < timeout:
-            _, out = self.run_cli(["status"])
-            if self.is_connected_output(out):
-                return True, time.time() - start_time
-            if self.stop_event.wait(1):
-                return False, 0.0
-        return False, 0.0
+    def wait(self, deadline, cancellable=True):
+        delay = min(0.25, max(0, deadline - time.monotonic()))
+        if cancellable:
+            self.stop_event.wait(delay)
+        else:
+            time.sleep(delay)
 
-    # -- job control --
-    def start(self, work_plan, opts):
+    def connect_route(self, city, node, route, timeout):
+        start = time.monotonic()
+        deadline = start + timeout
+        target = node or city
+        if not target or target.startswith("-"):
+            return "INVALID_LOC", 0
+        code, output = self.run_cli(["connect", "-n", target, route], deadline)
+        if code != 0:
+            if output:
+                self.log(output, "WARN")
+            return ("INVALID_LOC" if self.location_unavailable(output) else "FAILURE"), 0
+
+        expected = f"{city} - {node}" if node else city
+        while not self.stop_event.is_set() and time.monotonic() < deadline:
+            status = self.status(deadline)
+            connection = status.get("connection", "")
+            if self.location_unavailable(connection):
+                return "INVALID_LOC", 0
+            if connection.casefold().startswith("error:"):
+                self.log(connection, "WARN")
+                return "FAILURE", 0
+            if connection.casefold().startswith("connected to "):
+                actual = re.sub(r"\s+\((?:checking the connection|network interference detected)\)$",
+                                "", connection[13:], flags=re.I)
+                expected_name = expected.casefold()
+                actual_name = actual.casefold()
+                if actual_name != expected_name and (node or not actual_name.startswith(expected_name + " - ")):
+                    self.log(f"Requested {expected}, but Windscribe connected to {actual}.", "WARN")
+                    return "INVALID_LOC", 0
+                actual_route = status.get("protocol", "")
+                if actual_route and actual_route.casefold() != route.casefold():
+                    self.log(f"Requested {route}, but Windscribe connected via {actual_route}.", "WARN")
+                    return "FAILURE", 0
+                if actual_route and time.monotonic() <= deadline and not self.stop_event.is_set():
+                    return "CONNECTED", time.monotonic() - start
+            self.wait(deadline)
+        return "FAILURE", 0
+
+    @staticmethod
+    def location_unavailable(output):
+        output = output.casefold()
+        return any(text in output for text in ("location does not exist", "is disabled", "location not found"))
+
+    def _start(self, target, *args):
         self.stop_event.clear()
         self.running = True
-        threading.Thread(target=self._run, args=(work_plan, opts), daemon=True).start()
+        self.thread = threading.Thread(target=target, args=args)
+        self.thread.start()
+
+    def start(self, tasks, opts):
+        self._start(self._run, tasks, opts)
 
     def stop(self):
         self.stop_event.set()
-        self.log("Stopping after the current step...", "WARN")
+        self.log("Stopping and cleaning up the connection…", "WARN")
 
     def connect_to(self, result, timeout):
-        """Connects to a single route picked from the results."""
-        self.stop_event.clear()
-        self.running = True
-        threading.Thread(target=self._connect_one, args=(result, timeout), daemon=True).start()
+        self._start(self._connect_one, result, timeout)
 
     def disconnect(self):
-        self.stop_event.clear()
-        self.running = True
-        threading.Thread(target=self._disconnect, daemon=True).start()
+        self._start(self._disconnect)
+
+    def _finish(self, callback, *args):
+        def finish():
+            self.running = False
+            callback(*args)
+
+        self.app.post(finish)
+
+    def _cleanup(self):
+        if self.ensure_disconnected(cancellable=False, force_request=True):
+            return True
+        self.log("Could not confirm disconnection. Check Windscribe before continuing.", "FAILURE")
+        return False
 
     def _connect_one(self, r, timeout):
-        connected = False
+        attempted = connected = False
         route = f"{r['proto']}:{r['port']}"
         try:
-            self.log(f"Connecting to {r['city']} via {route}", "HEADER")
             self.phase(self.DISCONNECT, "active")
-            t0 = time.time()
             if not self.ensure_disconnected():
                 self.phase(self.DISCONNECT, "fail")
-                self.log("Could not disconnect the current session first.", "FAILURE")
+                self.log("Could not confirm the previous session was disconnected.", "FAILURE")
                 return
-            self.phase(self.DISCONNECT, "done", time.time() - t0)
+            self.phase(self.DISCONNECT, "done")
+            if self.stop_event.is_set():
+                return
+            attempted = True
             self.phase(self.CONNECT, "active")
-            start_ts = time.time()
-            self.run_cli(["connect", "-n", r["city"], route], timeout=timeout + 15)
-            connected, duration = self.wait_for_connection(start_ts, timeout)
-            if connected:
-                self.phase(self.CONNECT, "done", duration)
-                self.log(f"Connected to {r['city']} via {route} in {duration:.1f}s", "SUCCESS")
-            else:
-                self.phase(self.CONNECT, "fail")
-                self.log(f"Could not connect to {r['city']} via {route}", "FAILURE")
+            status, duration = self.connect_route(r["city"], r["node"], route, timeout)
+            connected = status == "CONNECTED" and not self.stop_event.is_set()
+            self.phase(self.CONNECT, "done" if connected else "fail", duration if connected else None)
         except Exception as e:
-            self.log(f"Critical Error: {e}", "FAILURE")
+            self.log(f"Connection error: {e}", "FAILURE")
         finally:
-            self.running = False
-            self.app.post(self.app.manual_connect_finished, r, connected)
+            if attempted and not connected:
+                self._cleanup()
+            self._finish(self.app.manual_connect_finished, r, connected)
 
     def _disconnect(self):
         done = False
         try:
-            done = self.ensure_disconnected()
+            done = self.ensure_disconnected(cancellable=False)
             self.log("Disconnected." if done else "Could not disconnect.", "INFO" if done else "FAILURE")
         finally:
-            self.running = False
-            self.app.post(self.app.disconnect_finished, done)
+            self._finish(self.app.disconnect_finished, done)
 
-    def _build_tasks(self, work_plan, opts):
-        keys = opts["keys"]
-        locations = [l for l in LocationManager.load_locations() if not keys or loc_key(l) in keys]
-        if opts["random_cities"]:
-            random.shuffle(locations)
-        tasks = [(loc, proto, port) for loc in locations for proto, ports in work_plan.items() for port in ports]
-        if opts["chaos_mode"]:
-            random.shuffle(tasks)
-        return locations, tasks
-
-    def _run(self, work_plan, opts):
+    def _run(self, tasks, opts):
         kept_connection = None
         ok = fail = executed = 0
+        attempted = False
+        run_id = opts["run_id"]
+        error = None
         try:
-            locations, tasks = self._build_tasks(work_plan, opts)
-            if not locations:
-                self.log(f"No locations match the selection (or locations.json is missing at {LOCATIONS_FILE})",
-                         "FAILURE")
-                return
-
             total = len(tasks)
-            self.log(f"Queued {len(locations)} locations, {total} tests", "HEADER")
-
-            for i, (loc, proto, port) in enumerate(tasks, 1):
+            tested = self.db.tested_routes(run_id)
+            pending = [(loc, proto, port) for loc, proto, port in tasks
+                       if (loc["location"], loc["city"], loc["country"], proto, port) not in tested]
+            self.log(f"Queued {len(pending)} remaining tests out of {total}", "HEADER")
+            for i, (loc, proto, port) in enumerate(pending, total - len(pending) + 1):
                 if self.stop_event.is_set():
                     break
-
                 city, node, country = loc["city"], loc["location"], loc["country"]
                 route = f"{proto}:{port}"
-
-                if opts["resume"] and self.db.is_tested(node, city, country, proto, port):
-                    continue
-
                 executed += 1
                 self.app.post(self.app.begin_test, i, total, executed, city, node, country, route)
-                self.log(f"[{i}/{total}] {city} ({country}) via {route}", "HEADER")
-
+                self.log(f"[{i}/{total}] {loc_name(city, node)} ({country}) via {route}", "HEADER")
                 self.phase(self.DISCONNECT, "active")
-                t0 = time.time()
                 if not self.ensure_disconnected():
                     self.phase(self.DISCONNECT, "fail")
-                    self.log("Could not disconnect, skipping this test.", "FAILURE")
-                    continue
-                self.phase(self.DISCONNECT, "done", time.time() - t0)
+                    if not self.stop_event.is_set():
+                        error = "Could not confirm the previous session was disconnected."
+                    break
+                self.phase(self.DISCONNECT, "done")
                 if self.stop_event.is_set():
                     break
 
+                attempted = True
                 self.phase(self.CONNECT, "active")
-                start_ts = time.time()
-                self.run_cli(["connect", "-n", city, route], timeout=opts["timeout"] + 15)
-                self.stop_event.wait(1)
-
-                _, status_out = self.run_cli(["status"])
-                if "Location does not exist" in status_out or "is disabled" in status_out:
-                    self.phase(self.CONNECT, "fail")
-                    self.log(f"{city} is unavailable, skipping.", "FAILURE")
-                    self.db.record_result(node, city, country, proto, port, "INVALID_LOC", 0, None, None,
-                                          opts["profile_name"])
-                    self.app.post(self.app.add_result_row, city, node, country, proto, port,
-                                  "INVALID_LOC", 0, None, None)
-                    fail += 1
-                    continue
-
-                connected, duration = self.wait_for_connection(start_ts, opts["timeout"])
-
-                # User pressed Stop while we were still connecting: undo and leave, don't record a bogus failure.
-                if self.stop_event.is_set() and not connected:
-                    self.run_cli(["disconnect"])
-                    self.log("Stopped while connecting; this test was not recorded.", "WARN")
+                status, duration = self.connect_route(city, node, route, opts["timeout"])
+                if self.stop_event.is_set():
                     break
 
                 ping_avg = loss = None
-                status_str = "FAILURE"
-                if connected:
-                    status_str = "SUCCESS"
-                    ok += 1
+                if status == "CONNECTED":
                     self.phase(self.CONNECT, "done", duration)
-                    self.log(f"Connected in {duration:.2f}s", "SUCCESS")
-
-                    if opts["settle"] > 0:
-                        self.phase(self.SETTLE, "active")
-                        self.stop_event.wait(opts["settle"])
+                    self.phase(self.SETTLE, "active" if opts["settle"] else "skip")
+                    if self.stop_event.wait(opts["settle"]):
+                        break
+                    if opts["settle"]:
                         self.phase(self.SETTLE, "done", opts["settle"])
-                    else:
-                        self.phase(self.SETTLE, "skip")
-
                     self.phase(self.PING, "active")
-                    t0 = time.time()
-                    result, err = self.pinger.run(opts["ping_host"], opts["ping_count"])
-                    self.phase(self.PING, "done" if result else "fail", time.time() - t0)
+                    started = time.monotonic()
+                    result, err = self.pinger.run(opts["ping_host"], opts["ping_count"], cancel=self.stop_event)
+                    if self.stop_event.is_set():
+                        break
+                    self.phase(self.PING, "done" if result else "fail", time.monotonic() - started)
                     self.app.post(self.app.set_ping, result)
+                    status = "SUCCESS" if result else "UNVERIFIED"
                     if result:
                         ping_avg, loss = result["avg"], result["loss"]
-                        self.log(f"Ping avg {ping_avg:.0f} ms (min {result['min']:.0f} / max {result['max']:.0f}), "
-                                 f"loss {loss:.0f}%", "INFO")
+                        self.log(f"Ping {ping_avg:.0f} ms, loss {loss:.0f}%", "INFO")
                     else:
-                        self.log(f"Ping failed: {err}", "WARN")
+                        loss = 100 if err == "no replies" else None
+                        self.log(f"Connected, but ping could not verify the route: {err}", "WARN")
+                else:
+                    self.phase(self.CONNECT, "fail")
+                    self.log(f"Could not connect to {loc_name(city, node)} via {route}", "FAILURE")
+
+                result_row = (city, node, country, proto, port, status, duration, ping_avg, loss)
+                self.db.record_result(run_id, node, city, country, proto, port, status, duration,
+                                      ping_avg, loss, opts["profile_name"])
+                self.app.post(self.app.add_result_row, *result_row)
+                if status == "SUCCESS":
+                    ok += 1
+                    if opts["stop_on_success"] and not self.stop_event.is_set():
+                        kept_connection = f"{loc_name(city, node)} · {route}"
+                        attempted = False
+                        break
                 else:
                     fail += 1
-                    self.phase(self.CONNECT, "fail", opts["timeout"])
-                    self.log(f"Timed out on {route}", "FAILURE")
 
-                self.db.record_result(node, city, country, proto, port, status_str, duration, ping_avg, loss,
-                                      opts["profile_name"])
-                self.app.post(self.app.add_result_row, city, node, country, proto, port, status_str,
-                              duration, ping_avg, loss)
-
-                if connected and opts["stop_on_success"]:
-                    kept_connection = f"{loc_name(city, node)} · {route}"
-                    self.log(f"Stop on success: staying connected to {kept_connection}.", "SUCCESS")
+                attempted = False
+                if not self._cleanup():
+                    error = "The session could not be disconnected."
                     break
-
-                self.run_cli(["disconnect"])
-                self.stop_event.wait(2)
-
+            self.db.finish_run(run_id, total)
         except Exception as e:
-            self.log(f"Critical Error: {e}", "FAILURE")
+            error = str(e)
         finally:
-            self.running = False
-            self.app.post(self.app.job_finished, kept_connection, ok, fail)
+            if attempted and not self._cleanup():
+                error = error or "The session could not be disconnected."
+            if error:
+                self.log(error, "FAILURE")
+            self._finish(self.app.job_finished, kept_connection, ok, fail, error)
 
 
 # ---------------------------------------------------------------------------
@@ -1221,7 +1330,7 @@ class App(ctk.CTk):
         "country": lambda r: r["country"].lower(),
         "route": lambda r: (r["proto"], r["port"]),
         "status": lambda r: r["status"],
-        "time": lambda r: r["duration"] if r["status"] == "SUCCESS" else float("inf"),
+        "time": lambda r: r["duration"] if r["status"] in ("SUCCESS", "UNVERIFIED") else float("inf"),
         "ping": lambda r: r["ping"] if r["ping"] is not None else float("inf"),
         "loss": lambda r: r["loss"] if r["loss"] is not None else float("inf"),
     }
@@ -1238,7 +1347,11 @@ class App(ctk.CTk):
         i18n.set_language(self.config_data["language"])
         _FONT_CACHE.clear()
 
+        if i18n.RTL:
+            load_persian_fonts()
         super().__init__()
+        if IS_WINDOWS and APP_ICON.is_file():
+            self.iconbitmap(default=str(APP_ICON))
         init_fonts(self)
         try:
             self.scale = ctk.ScalingTracker.get_window_scaling(self)
@@ -1258,6 +1371,14 @@ class App(ctk.CTk):
         self.port_vars = {}
         self.port_buttons = {}
         self.results = []
+        self.visible_results = []
+        self.results_dirty = False
+        self.result_refresh = None
+        self.best_ids = None
+        self.active_run_id = None
+        self.run_labels = {}
+        self.legacy_runs = set()
+        self.closing = False
         self.sort_col = None
         self.sort_desc = False
         self.result_filter = "All"
@@ -1277,7 +1398,8 @@ class App(ctk.CTk):
         self.sidebar_open = bool(self.config_data.get("sidebar_open", True))
 
         size, radius = max(10, int(14 * self.scale)), 4.0 * self.scale
-        self.dots = {"SUCCESS": make_dot(GOOD, size, radius), "FAILURE": make_dot(BAD, size, radius),
+        self.dots = {"SUCCESS": make_dot(GOOD, size, radius), "UNVERIFIED": make_dot(WARN, size, radius),
+                     "FAILURE": make_dot(BAD, size, radius),
                      "INVALID_LOC": make_dot(WARN, size, radius), "fast": make_dot(GOOD, size, radius),
                      "medium": make_dot(WARN, size, radius), "slow": make_dot(BAD, size, radius)}
 
@@ -1285,6 +1407,7 @@ class App(ctk.CTk):
         self.setup_ui()
         self.worker = WindscribeWorker(self, resolve_cli(self.entry_cli.get()) or DEFAULT_CLI)
         self.apply_config_to_ui(self.last_settings)
+        self.refresh_run_selector()
         self.reload_results_table()
         self.refresh_cli_status()
         self.refresh_locations_info()
@@ -1303,7 +1426,7 @@ class App(ctk.CTk):
 
     def _drain_ui_queue(self):
         try:
-            while True:
+            for _ in range(100):
                 fn, args, kwargs = self._ui_queue.get_nowait()
                 try:
                     fn(*args, **kwargs)
@@ -1777,7 +1900,7 @@ class App(ctk.CTk):
     def build_results_card(self, parent):
         c = card(parent)
         c.grid_columnconfigure(0, weight=1)
-        c.grid_rowconfigure(2, weight=1)
+        c.grid_rowconfigure(3, weight=1)
 
         tb = frame(c, fg_color=CARD)
         tb.grid(row=0, column=0, sticky="ew", padx=12, pady=10)
@@ -1806,9 +1929,16 @@ class App(ctk.CTk):
         ghost_button(self.log_tools, t("clear"), self.clear_logs, width=self.text_width(t("clear"), sans(12)) + 28,
                      height=28).pack(side=end(), padx=pads(0, 6))
 
-        divider(c).grid(row=1, column=0, sticky="ew")
+        history = frame(c, fg_color=CARD)
+        history.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
+        label(history, t("run_history"), 11, MUTED).pack(side=start(), padx=pads(0, 8))
+        self.combo_runs = ctk.CTkComboBox(history, width=260, height=28, state="readonly",
+                                          font=sans(12), dropdown_font=sans(12), justify=justify(),
+                                          values=[t("no_runs")], command=self.select_run)
+        self.combo_runs.pack(side=start())
+        divider(c).grid(row=2, column=0, sticky="ew")
         body = frame(c, fg_color=CARD)
-        body.grid(row=2, column=0, sticky="nsew", padx=pads(6, 4), pady=(2, 8))
+        body.grid(row=3, column=0, sticky="nsew", padx=pads(6, 4), pady=(2, 8))
         body.grid_columnconfigure(0, weight=1)
         body.grid_rowconfigure(0, weight=1)
 
@@ -1894,11 +2024,11 @@ class App(ctk.CTk):
         sb.grid(row=0, column=gcol(1, 2), sticky="ns")
         return tree
 
-    def tree_insert(self, tree, iid, name, image, values, tags):
+    def tree_insert(self, tree, iid, name, image, values, tags, index="end"):
         if i18n.RTL:
-            tree.insert("", "end", iid=iid, values=tuple(vis(v) for v in (name,) + tuple(values)), tags=tags)
+            tree.insert("", index, iid=iid, values=tuple(vis(v) for v in (name,) + tuple(values)), tags=tags)
         else:
-            tree.insert("", "end", iid=iid, text=f"  {name}", image=image, values=values, tags=tags)
+            tree.insert("", index, iid=iid, text=f"  {name}", image=image, values=values, tags=tags)
 
     def build_insights(self, parent):
         works = card(parent)
@@ -1929,6 +2059,10 @@ class App(ctk.CTk):
         self.log_tools.pack_forget()
         if name == "Results":
             self.results_tools.pack(side=start(), fill="x", expand=True, padx=pads(10, 0))
+            if self.results_dirty:
+                self.render_results()
+        elif name == "Best routes":
+            self.render_best()
         elif name == "Log":
             self.log_tools.pack(side=start(), fill="x", expand=True, padx=pads(10, 0))
 
@@ -2117,29 +2251,77 @@ class App(ctk.CTk):
         self.after(1000, self._tick)
 
     # ---------------- results ----------------
+    def refresh_run_selector(self, preferred=None):
+        self.run_labels = {}
+        self.run_profiles = {}
+        self.legacy_runs = set()
+        for run_id, profile, started, legacy in self.worker.db.list_runs():
+            if legacy:
+                self.legacy_runs.add(run_id)
+                profile = t("legacy_results")
+            self.run_profiles[run_id] = profile
+            self.run_labels[vis(f"#{run_id}  {started}  {profile}")] = run_id
+        shown = next((name for name, run_id in self.run_labels.items() if run_id == preferred),
+                     next(iter(self.run_labels), vis(t("no_runs"))))
+        self.active_run_id = self.run_labels.get(shown)
+        self.combo_runs.configure(values=list(self.run_labels) or [shown])
+        self.combo_runs.set(shown)
+
+    def select_run(self, shown):
+        if self.worker_running() or shown not in self.run_labels:
+            return
+        self.active_run_id = self.run_labels[shown]
+        self.reload_results_table()
+
+    def append_result(self, city, node, country, proto, port, status, duration, ping, loss):
+        if status == "SUCCESS" and ping is None:
+            status = "UNVERIFIED"  # Results from older builds used SUCCESS for the tunnel alone.
+        row = {"id": len(self.results), "city": city, "node": node or "", "country": country,
+               "proto": proto, "port": port, "status": status, "duration": duration or 0,
+               "ping": ping, "loss": loss}
+        self.results.append(row)
+        return row
+
     def add_result_row(self, city, node, country, proto, port, status, duration, ping, loss):
-        self.results.append({"id": len(self.results), "city": city, "node": node or "", "country": country,
-                             "proto": proto, "port": port, "status": status, "duration": duration or 0,
-                             "ping": ping, "loss": loss})
-        self.render_data()
+        row = self.append_result(city, node, country, proto, port, status, duration, ping, loss)
+        if self.view != "Results":
+            self.results_dirty = True
+        elif self.matches_result(row, self.entry_search.get().lower().split()):
+            index = self.result_insert_index(row)
+            self.visible_results.insert(index, row)
+            self.insert_result(row, index)
+        if self.result_refresh is None:
+            self.result_refresh = self.after(200, self.refresh_result_summary)
 
     def reload_results_table(self):
         self.results = []
-        for city, node, country, proto, port, status, duration, ping, loss in self.worker.db.fetch_results():
-            self.results.append({"id": len(self.results), "city": city, "node": node or "", "country": country,
-                                 "proto": proto, "port": port, "status": status, "duration": duration or 0,
-                                 "ping": ping, "loss": loss})
+        self.tree.selection_remove(*self.tree.selection())
+        self.best_tree.selection_remove(*self.best_tree.selection())
+        for row in self.worker.db.fetch_results(self.active_run_id):
+            self.append_result(*row)
         self.render_data()
 
     def render_data(self):
         self.render_results()
-        self.render_best()
+        self.best_ids = None
+        self.refresh_result_summary()
+
+    def refresh_result_summary(self):
+        if self.result_refresh is not None:
+            self.after_cancel(self.result_refresh)
+            self.result_refresh = None
+        if self.view == "Results":
+            self.update_result_controls()
+        if self.view == "Best routes":
+            self.render_best()
         self.render_stats()
         self.render_insights()
         if not self.worker_running():
             self.render_hero()
 
     def best_routes(self):
+        if self.active_run_id in self.legacy_runs:
+            return []
         rows = [r for r in self.results if r["status"] == "SUCCESS" and r["ping"] is not None]
         rows.sort(key=lambda r: (r["ping"], r["loss"] or 0, r["duration"]))
         return rows
@@ -2155,14 +2337,69 @@ class App(ctk.CTk):
 
     def result_values(self, r):
         return (r["country"], f"{r['proto']}:{r['port']}", self.status_label(r["status"]),
-                t("secs", v=f"{r['duration']:.1f}") if r["status"] == "SUCCESS" else "–",
+                t("secs", v=f"{r['duration']:.1f}") if r["status"] in ("SUCCESS", "UNVERIFIED") else "–",
                 f"{r['ping']:.0f} {t('ms')}" if r["ping"] is not None else "–",
                 f"{r['loss']:.0f}%" if r["loss"] is not None else "–")
 
     def render_results(self):
         if not hasattr(self, "tree"):
             return
-        query = self.entry_search.get().strip().lower()
+        if self.view != "Results":
+            self.results_dirty = True
+            return
+        query = self.entry_search.get().lower().split()
+        rows = [row for row in self.results if self.matches_result(row, query)]
+        if self.sort_col:
+            rows.sort(key=self.SORT_KEYS[self.sort_col], reverse=self.sort_desc)
+        else:
+            rows.reverse()
+        selection = self.tree.selection()
+        self.tree.delete(*self.tree.get_children())
+        self.visible_results = rows
+        for row in rows:
+            self.insert_result(row)
+        if selection and self.tree.exists(selection[0]):
+            self.tree.selection_set(selection[0])
+        self.results_dirty = False
+        self.update_result_controls()
+
+    def matches_result(self, row, query):
+        if self.result_filter == "Connected" and row["status"] != "SUCCESS":
+            return False
+        if self.result_filter == "Failed" and row["status"] == "SUCCESS":
+            return False
+        if not query:
+            return True
+        name = loc_name(row["city"], row["node"])
+        status = self.status_label(row["status"])
+        text = f"{name} {row['country']} {row['proto']}:{row['port']} {status}".lower()
+        return all(token in text for token in query)
+
+    def result_insert_index(self, row):
+        if not self.sort_col:
+            return 0
+        key = self.SORT_KEYS[self.sort_col]
+        target = key(row)
+        low, high = 0, len(self.visible_results)
+        while low < high:
+            middle = (low + high) // 2
+            value = key(self.visible_results[middle])
+            before = value >= target if self.sort_desc else value <= target
+            if before:
+                low = middle + 1
+            else:
+                high = middle
+        return low
+
+    def insert_result(self, row, index="end"):
+        tags = ["odd" if row["id"] % 2 else "even"]
+        if row["status"] != "SUCCESS":
+            tags.append("muted")
+        self.tree_insert(self.tree, str(row["id"]), loc_name(row["city"], row["node"]),
+                         self.dots.get(row["status"], self.dots["FAILURE"]),
+                         self.result_values(row), tags, index)
+
+    def update_result_controls(self):
         ok = sum(1 for r in self.results if r["status"] == "SUCCESS")
         counts = {"All": len(self.results), "Connected": ok, "Failed": len(self.results) - ok}
         for name, b in self.filter_buttons.items():
@@ -2171,50 +2408,32 @@ class App(ctk.CTk):
                         fg_color=ACCENT_SOFT if active else "transparent",
                         border_color=ACCENT_LINE if active else BORDER_2, text_color=TEXT if active else TEXT_2)
 
-        rows = []
-        for r in self.results:
-            if self.result_filter == "Connected" and r["status"] != "SUCCESS":
-                continue
-            if self.result_filter == "Failed" and r["status"] == "SUCCESS":
-                continue
-            if query:
-                hay = f"{loc_name(r['city'], r['node'])} {r['country']} {r['proto']}:{r['port']} " \
-                      f"{self.status_label(r['status'])}".lower()
-                if not all(tok in hay for tok in query.split()):
-                    continue
-            rows.append(r)
-        if self.sort_col:
-            rows.sort(key=self.SORT_KEYS[self.sort_col], reverse=self.sort_desc)
-        else:
-            rows.reverse()  # newest first
-
-        self.tree.delete(*self.tree.get_children())
-        for n, r in enumerate(rows):
-            tags = ["odd" if n % 2 else "even"]
-            if r["status"] != "SUCCESS":
-                tags.append("muted")
-            self.tree_insert(self.tree, str(r["id"]), loc_name(r["city"], r["node"]), self.dots[r["status"]],
-                             self.result_values(r), tags)
-
         if not self.results:
             self.lbl_empty.configure(text=t("empty_results"))
             self.lbl_empty.place(relx=0.5, rely=0.5, anchor="center")
-        elif not rows:
+        elif not self.visible_results:
             self.lbl_empty.configure(text=t("empty_filter"))
             self.lbl_empty.place(relx=0.5, rely=0.5, anchor="center")
         else:
             self.lbl_empty.place_forget()
 
     def render_best(self):
-        rows = self.best_routes()
+        rows = self.best_routes()[:100]
+        ids = tuple(row["id"] for row in rows)
+        if ids == self.best_ids:
+            return
+        self.best_ids = ids
+        selection = self.best_tree.selection()
         self.best_tree.delete(*self.best_tree.get_children())
-        for n, r in enumerate(rows[:100], 1):
+        for n, r in enumerate(rows, 1):
             self.tree_insert(self.best_tree, str(r["id"]), f"{n}.  {loc_name(r['city'], r['node'])}",
                              self.dots[ping_quality(r["ping"])],
                              (r["country"], f"{r['proto']}:{r['port']}", f"{r['ping']:.0f} {t('ms')}",
                               f"{r['loss']:.0f}%" if r["loss"] is not None else "–",
                               t("secs", v=f"{r['duration']:.1f}")),
                              ("odd" if n % 2 == 0 else "even",))
+        if selection and self.best_tree.exists(selection[0]):
+            self.best_tree.selection_set(selection[0])
 
     def render_stats(self):
         total = len(self.results)
@@ -2352,8 +2571,10 @@ class App(ctk.CTk):
     def refresh_locations_info(self):
         """The missing-list hint and the 'last updated' tooltip in the sidebar."""
         updated = LocationManager.last_updated()
-        self.tip_update_list.text = t("update_tip") + "\n" + (
-            t("current_list", d=updated.strftime("%Y-%m-%d %H:%M")) if updated else t("no_list_yet"))
+        list_status = t("bundled_list" if self.locations else "no_list_yet")
+        if updated:
+            list_status = t("current_list", d=updated.strftime("%Y-%m-%d %H:%M"))
+        self.tip_update_list.text = t("update_tip") + "\n" + list_status
         if self.locations:
             self.lbl_no_locations.pack_forget()
         else:
@@ -2669,7 +2890,13 @@ class App(ctk.CTk):
         self.config_data["last_settings"] = self.gather_config_data()
         self.config_data["cli_path"] = self.entry_cli.get().strip()
         self.config_data["sidebar_open"] = self.sidebar_open
-        ConfigManager.save_config(self.config_data)
+        try:
+            ConfigManager.save_config(self.config_data)
+            return True
+        except OSError as e:
+            self.log_message(f"Could not save settings: {e}", "FAILURE")
+            self.toast(t("settings_save_error", error=e), "error", ms=7000)
+            return False
 
     def ask_profile_name(self):
         d = ctk.CTkToplevel(self)
@@ -2705,7 +2932,8 @@ class App(ctk.CTk):
     def save_profile(self, name):
         self.saved_profiles[name] = self.gather_config_data()
         self.config_data["saved_profiles"] = self.saved_profiles
-        self.save_all_config()
+        if not self.save_all_config():
+            return
         self.combo_profiles.configure(values=list(self.saved_profiles.keys()))
         self.combo_profiles.set(name)
         self.current_profile_name = name
@@ -2729,7 +2957,8 @@ class App(ctk.CTk):
             return
         del self.saved_profiles[name]
         self.config_data["saved_profiles"] = self.saved_profiles
-        ConfigManager.save_config(self.config_data)
+        if not self.save_all_config():
+            return
         self.combo_profiles.configure(values=list(self.saved_profiles.keys()))
         self.set_profile_placeholder()
         self.current_profile_name = "Manual"
@@ -2774,9 +3003,10 @@ class App(ctk.CTk):
             self.btn_start.grid()
             self.update_scope_preview()
         self.btn_disconnect.configure(state="disabled" if running else "normal")
+        self.combo_runs.configure(state="disabled" if running else "readonly")
 
     def start_job(self):
-        if self.worker.running:
+        if self.worker.running or self.closing:
             return
         plan = self.get_plan()
         if not plan:
@@ -2796,35 +3026,49 @@ class App(ctk.CTk):
         if ping_count is None:
             return
         host = self.entry_ping_host.get().strip()
-        if not host or " " in host:
+        if not host or host.startswith("-") or any(c.isspace() for c in host):
             self.flag_invalid(self.entry_ping_host, t("bad_host"))
             return
 
-        resume = bool(self.sw_resume.get())
-        stored = self.worker.db.get_row_count()
-        if not resume and stored and not ask_yes_no(self, t("start_fresh"), t("start_fresh_q", n=num(stored))):
+        locations = list(self.scope_locations())
+        if not locations:
+            self.toast(t("no_list_toast"), "warn", action=self.update_locations, action_text=t("download"), ms=7000)
             return
 
-        self.save_all_config()
-        if not resume:
-            self.worker.db.clear_db()
+        profile_name = self.current_profile_name or "Manual"
+        opts = {
+            "timeout": timeout, "settle": settle, "ping_count": ping_count, "ping_host": host,
+            "stop_on_success": bool(self.sw_stop_success.get()), "profile_name": profile_name,
+        }
+        shuffle_cities = bool(self.sw_random_cities.get())
+        shuffle_routes = bool(self.sw_chaos.get())
+        settings = json.dumps({
+            **opts, "cli": cli, "locations": sorted(loc_key(loc) for loc in locations),
+            "plan": list(plan.items()), "shuffle_cities": shuffle_cities, "shuffle_routes": shuffle_routes,
+        }, sort_keys=True)
+        if not self.save_all_config():
+            return
+        try:
+            opts["run_id"] = self.worker.db.open_run(profile_name, settings, bool(self.sw_resume.get()))
+        except sqlite3.Error as e:
+            self.toast(t("run_error", error=e), "error", ms=7000)
+            return
+        if shuffle_cities:
+            random.shuffle(locations)
+        tasks = [(loc, proto, port) for loc in locations for proto, ports in plan.items() for port in ports]
+        if shuffle_routes:
+            random.shuffle(tasks)
+        self.refresh_run_selector(opts["run_id"])
         self.reload_results_table()
 
-        profile_name = self.current_profile_name or "Manual"
         scope_title, _ = self.scope_summary()
         self.run = {"kind": "job", "scope": scope_title, "profile": profile_name,
                     "started": datetime.datetime.now(), "started_ts": time.time(), "stopped": False,
-                    "current": 0, "total": self.test_count()}
+                    "current": len(self.results), "total": len(tasks)}
         self.step = None
         self.set_connected(None)
-        opts = {
-            "keys": set(self.selected_keys), "resume": resume, "timeout": timeout, "settle": settle,
-            "ping_count": ping_count, "ping_host": host,
-            "random_cities": bool(self.sw_random_cities.get()), "chaos_mode": bool(self.sw_chaos.get()),
-            "stop_on_success": bool(self.sw_stop_success.get()), "profile_name": profile_name,
-        }
         self.worker.cli_cmd = cli
-        self.worker.start(plan, opts)
+        self.worker.start(tasks, opts)
         self.set_running_ui(True)
         self.show_hero("live")
         self.lbl_caption.configure(text=t("cap_starting").upper(), text_color=ACCENT)
@@ -2842,15 +3086,17 @@ class App(ctk.CTk):
         self.btn_stop.configure(state="disabled", text=t("stopping"))
         self.lbl_caption.configure(text=t("cap_stopping").upper(), text_color=WARN)
 
-    def job_finished(self, kept_connection, ok, fail):
-        stopped = self.worker.stop_event.is_set()
+    def job_finished(self, kept_connection, ok, fail, error):
+        stopped = self.worker.stop_event.is_set() or bool(error)
         if self.run:
             self.run.update(finished=datetime.datetime.now(), stopped=stopped, kept=kept_connection)
         self.title(APP_NAME)
         self.set_running_ui(False)
         self.render_header()
-        self.render_data()
-        if kept_connection:
+        self.refresh_result_summary()
+        if error:
+            self.toast(t("run_error", error=error), "error", ms=7000)
+        elif kept_connection:
             self.set_connected(kept_connection)
             self.log_message("Job finished (connection kept).", "HEADER")
             self.toast(t("connected_to", x=kept_connection), "success")
@@ -2867,7 +3113,7 @@ class App(ctk.CTk):
     def connect_result(self, r):
         if not r:
             return
-        if self.worker.running:
+        if self.worker.running or self.closing:
             self.toast(t("wait_run"), "warn")
             return
         cli = self.refresh_cli_status()
@@ -2900,7 +3146,7 @@ class App(ctk.CTk):
         self.render_hero()
 
     def disconnect_vpn(self):
-        if self.worker.running:
+        if self.worker.running or self.closing:
             return
         cli = self.refresh_cli_status()
         if not cli:
@@ -2918,7 +3164,10 @@ class App(ctk.CTk):
         self.toast(t("disconnected") if done else t("could_not_disconnect"), "info" if done else "error", ms=2200)
 
     def export_csv(self):
-        count, path = self.worker.db.export_to_csv(self.current_profile_name)
+        if self.active_run_id is None:
+            self.toast(t("no_runs"), "info")
+            return
+        count, path = self.worker.db.export_to_csv(self.active_run_id, self.run_profiles[self.active_run_id])
         if count == -1:
             self.toast(t("csv_failed", e=path), "error", ms=6000)
         else:
@@ -2945,17 +3194,33 @@ class App(ctk.CTk):
                 pass
 
     def on_close(self):
+        if self.closing:
+            return
         if self.worker.running:
             if not ask_yes_no(self, t("quit"), t("quit_q")):
                 return
-            self.worker.stop_event.set()
-        try:
-            if self.state() == "normal":
-                self.config_data["window"] = self.geometry()
-            self.save_all_config()
-        except Exception as e:
-            print(f"Close Error: {e}")
+            self.closing = True
+            self.stop_job()
+            self.wait_for_close()
+            return
+        self.finish_close()
+
+    def wait_for_close(self):
+        if self.worker.running or (self.worker.thread and self.worker.thread.is_alive()):
+            self.after(50, self.wait_for_close)
+            return
+        self.finish_close()
+
+    def finish_close(self):
+        if self.state() == "normal":
+            self.config_data["window"] = self.geometry()
+        if not self.save_all_config():
+            self.closing = False
+            self.relaunch = False
+            return False
+        self.worker.db.close()
         self.destroy()
+        return True
 
 
 def restart():
@@ -2975,7 +3240,19 @@ def restart():
 
 
 def main():
+    migrate_portable_data(Path(APP_PATH), DATA_PATH)
     app = App()
+    if "--smoke-test" in sys.argv:
+        app.update()
+        if not app.locations:
+            raise RuntimeError("The default locations did not load.")
+        if IS_WINDOWS and not APP_ICON.is_file():
+            raise RuntimeError("The Windows icon did not load.")
+        if IS_WINDOWS and i18n.RTL and SANS != PERSIAN_FONT:
+            raise RuntimeError("Vazirmatn did not load for the Farsi UI.")
+        if not app.finish_close():
+            raise RuntimeError("The application did not close.")
+        return
     app.mainloop()
     if app.relaunch:
         # The new language changes the whole layout direction, so the window is rebuilt from scratch.

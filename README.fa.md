@@ -104,12 +104,12 @@ python main.py
 
 ```bash
 pip install pyinstaller
-pyinstaller --noconsole --onefile --name AutoScribe --collect-data customtkinter main.py
+pyinstaller --noconsole --onefile --name AutoScribe --collect-data customtkinter --add-data "locations.json:." --icon assets/autoscribe.ico --add-data "assets/autoscribe.ico:assets" --add-data "assets/vazirmatn:assets/vazirmatn" main.py
 ```
 
 <div dir="rtl">
 
-فایل `locations.json` را کنار `dist\AutoScribe.exe` قرار دهید.
+فایل `dist\AutoScribe.exe` را اجرا کنید. فهرست سرورها در فایل اجرایی است و داده‌های کاربر در `%LOCALAPPDATA%\AutoScribe` ذخیره می‌شود.
 
 ## مشارکت
 

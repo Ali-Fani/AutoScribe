@@ -23,13 +23,13 @@ throttled and you'd otherwise have to try routes by hand.
 - **Searchable location picker** – type to find any country, city or server, filter by region, and select whole countries or single servers. You see how many tests that adds up to before you start.
 - **Up-to-date server list** – one click on **Update list** downloads the current server list from windscribe.com.
 - **Protocol priority** – reorder protocols and choose exactly which ports to test.
-- **Resume** – skip combinations that are already tested and pick up where you left off.
-- **Stop on first success** – stop the run and stay connected as soon as one route works.
+- **Resume and run history** – continue an unfinished run with matching settings or browse previous results.
+- **Stop on first success** – stay connected to the first route that replies to ping.
 - **Profiles** – save and load complete sets of settings.
 - **Live dashboard** – the server being tested, each step (disconnect → connect → settle → ping), progress, time left, success rate and best ping.
 - **What works here** – success rate per protocol, with a tip when a protocol keeps failing.
 - **Searchable, sortable results**, with a right-click menu to copy or connect.
-- **CSV export** of all results to the `reports/` folder.
+- **CSV export** of the selected run to the `reports/` folder.
 - **Keyboard shortcuts** for the common actions.
 - **Three languages** – English, Farsi (fully right-to-left) and Russian. Switch at the bottom of the sidebar; the first launch follows your Windows display language.
 
@@ -95,10 +95,10 @@ python main.py
 
 ```bash
 pip install pyinstaller
-pyinstaller --noconsole --onefile --name AutoScribe --collect-data customtkinter main.py
+pyinstaller --noconsole --onefile --name AutoScribe --collect-data customtkinter --add-data "locations.json:." --icon assets/autoscribe.ico --add-data "assets/autoscribe.ico:assets" --add-data "assets/vazirmatn:assets/vazirmatn" main.py
 ```
 
-Put `locations.json` in the same folder as `dist\AutoScribe.exe`.
+Run `dist\AutoScribe.exe`. The built-in list ships with the executable. Settings, run history, updated locations, and reports are saved in `%LOCALAPPDATA%\AutoScribe`. Data from older copies is imported from next to the executable when the corresponding user data file is absent.
 
 ## Contributing
 
